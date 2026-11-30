@@ -76,6 +76,45 @@ Replacing YOLO predictions with ground-truth 2D projections checks the landmark 
 | 90th percentile | 0.000043 | 0.026846 |
 | Maximum | 0.000068 | 0.040213 |
 
+## Failure Analysis — 10K Experiment
+
+PnP returned a pose for all 1,000 held-out images. **Fourteen estimates (1.4%) exceeded at least one analysis threshold**: translation error greater than 5 m or rotation error greater than 30°. These thresholds define the groups for this study. They have no standing as spacecraft-navigation safety requirements.
+
+| Outcome | Images | Share of test set |
+| --- | ---: | ---: |
+| Normal (within both thresholds) | 986 | 98.6% |
+| Catastrophic (exceeded either or both thresholds) | 14 | 1.4% |
+
+Of the 14 catastrophic cases, 3 exceeded only the translation threshold, 4 exceeded only the rotation threshold, and 7 exceeded both.
+
+### Keypoint localization and target visibility
+
+The clearest association with catastrophic pose error was poor 2D keypoint localization. For each image, the mean keypoint error in pixels was normalized by the square root of the approximate bounding-box area. The median normalized error was **21.5 times as large** in the catastrophic group as in the normal group.
+
+| Metric (median within each group) | Normal | Catastrophic |
+| --- | ---: | ---: |
+| Normalized 2D keypoint error | 1.234% | 26.566% |
+| Local contrast | 23.853 | 12.284 |
+| Target size (approximate bounding box) | 12.646% | 9.387% |
+| Overexposure | 6.994% | 4.225% |
+| Underexposure | 3.149% | 0.000% |
+
+Catastrophic cases also had lower median local contrast and smaller median target boxes. Visual inspection of severe errors revealed deep shadow, overexposure, and strong solar glare that obscured structural features. Reduced spacecraft visibility is a plausible contributor. Across the test set, however, simple brightness measurements showed no strong monotonic relationship with pose error. The approximate boxes include surrounding background pixels, which limits how well these measurements isolate illumination on the spacecraft. The analysis does not establish illumination as the primary cause of failure.
+
+### Visual comparisons
+
+Each comparison shows the input image on the left and the keypoint overlay on the right. **Green circles** mark ground-truth keypoints and **red crosses** mark YOLO predictions. Select an image to view the full-resolution PNG.
+
+| Successful case · `output_0007373.png` | Successful case · `output_0009242.png` |
+| --- | --- |
+| [![HST against dark space with predicted and annotated keypoints closely aligned](docs/images/output_0007373_comparison.png)](docs/images/output_0007373_comparison.png) | [![HST near Earth's bright limb with closely aligned keypoints](docs/images/output_0009242_comparison.png)](docs/images/output_0009242_comparison.png) |
+| The telescope body and appendages are distinct against dark space. Predicted keypoints closely follow their annotated positions. | Despite the bright Earth background, the body and panel edges remain distinguishable and the two sets of markers largely overlap. |
+
+| Severe underexposure · `output_0006065.png` | Severe overexposure · `output_0003683.png` |
+| --- | --- |
+| [![Dimly lit HST with predicted keypoints clustered near the center](docs/images/output_0006065_comparison.png)](docs/images/output_0006065_comparison.png) | [![Washed-out HST with predicted keypoints displaced from annotations](docs/images/output_0003683_comparison.png)](docs/images/output_0003683_comparison.png) |
+| Underexposure was 76.935%. Predictions cluster near the center while the annotations span the spacecraft. Mean 2D error was **64.389 px**, translation error **253.864 m**, and rotation error **150.901°**. | Overexposure was 95.269%. Much of the structure blends into the bright background. Mean 2D error was **144.019 px**, translation error **5.748 m**, and rotation error **178.626°**. |
+
 ## Repository structure
 
 | Stage | Initial 1K | Latest 10K |
@@ -123,4 +162,4 @@ MyDrive/HST/
 
 ## Current status
 
-The 10K experiment has completed preprocessing, training, held-out YOLO testing, 2D localization analysis, and PnP pose evaluation. Typical localization and pose errors decreased substantially from the initial smoke test. Investigating the images with extreme translation and rotation errors remains the next step.
+The 10K experiment has completed preprocessing, training, held-out test evaluation, 2D keypoint localization analysis, and PnP pose evaluation. The failure analysis compared successful and catastrophic predictions visually and compared the two groups statistically. Most test images had accurate pose estimates under the selected criteria, but the extreme errors warrant further investigation of navigation reliability. The next study will examine PnP reprojection errors and the geometry of the keypoint correspondences in catastrophic cases.
