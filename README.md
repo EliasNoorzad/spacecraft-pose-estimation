@@ -78,30 +78,78 @@ Replacing YOLO predictions with ground-truth 2D projections checks the landmark 
 
 ## Failure Analysis — 10K Experiment
 
-PnP returned a pose for all 1,000 held-out images. **Fourteen estimates (1.4%) exceeded at least one analysis threshold**: translation error greater than 5 m or rotation error greater than 30°. These thresholds define the groups for this study. They have no standing as spacecraft-navigation safety requirements.
+Across the 1,000 held-out images, we examined how 2D landmark localization, illumination, and apparent spacecraft size relate to camera-relative 6-DoF pose error. We varied the translation and rotation limits, compared the images within and exceeding the primary limits, and ranked the estimates to compare equal-sized groups at the two ends of the error distribution.
 
-| Outcome | Images | Share of test set |
+### Threshold sensitivity
+
+PnP returned a pose for every test image. To assess the accuracy of those estimates, we counted an image as exceeding the limits if its translation error **or** its rotation error was strictly above the corresponding limit. The limits are exploratory criteria for this dataset. Mission-specific accuracy requirements would need to be defined separately.
+
+| Translation limit | Rotation limit | Within thresholds | Exceeding thresholds | Exceeding (%) |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.5 m | 5° | 770 | 230 | 23.0% |
+| 1.0 m | 10° | 951 | 49 | 4.9% |
+| 2.0 m | 15° | 977 | 23 | 2.3% |
+| 5.0 m | 30° | 986 | 14 | 1.4% |
+
+The choice of limits substantially changes the measured exceedance rate. At 0.5 m and 5°, 23.0% of estimates exceeded at least one limit. At the primary limits of **1 m and 10°**, the share fell to **4.9%**. The **1.4%** figure applies only to the 5 m and 30° limits.
+
+### Keypoint localization and pose accuracy
+
+To compare localization across images with different apparent target sizes, we express each image’s mean pixel error as a percentage of the linear scale of its approximate target box.
+
+**Normalized error (%) = 100 × mean 2D keypoint error (pixels) / √(approximate bounding-box area in pixels²).**
+
+| Translation / rotation limits | Median normalized error, within | Median normalized error, exceeding |
 | --- | ---: | ---: |
-| Normal (within both thresholds) | 986 | 98.6% |
-| Catastrophic (exceeded either or both thresholds) | 14 | 1.4% |
+| 0.5 m / 5° | 1.127% | 1.951% |
+| 1 m / 10° | 1.212% | 4.086% |
+| 2 m / 15° | 1.226% | 13.443% |
+| 5 m / 30° | 1.234% | 26.566% |
 
-Of the 14 catastrophic cases, 3 exceeded only the translation threshold, 4 exceeded only the rotation threshold, and 7 exceeded both.
+The median keypoint error was higher in the exceeding group at every threshold pair. The gap widened as the limits selected more severe pose errors. At 1 m / 10°, the exceeding group’s median was **3.37 times** the within-group median. At 5 m / 30°, it was **21.53 times** as large. This consistent association leaves open how landmark geometry and PnP sensitivity affect the pose error for a given localization error.
 
-### Keypoint localization and target visibility
+### Normalization and apparent target size
 
-The clearest association with catastrophic pose error was poor 2D keypoint localization. For each image, the mean keypoint error in pixels was normalized by the square root of the approximate bounding-box area. The median normalized error was **21.5 times as large** in the catastrophic group as in the normal group.
+Spearman rank correlations (ρ) across all 1,000 test images quantify how each image feature varies with localization and pose error.
 
-| Metric (median within each group) | Normal | Catastrophic |
+| Feature | Mean 2D error (px) | Normalized 2D error | Translation error | Rotation error |
+| --- | ---: | ---: | ---: | ---: |
+| Local contrast | −0.068 | −0.089 | −0.091 | −0.014 |
+| Overexposure | 0.042 | 0.054 | 0.043 | 0.039 |
+| Underexposure | −0.170 | −0.209 | −0.080 | −0.162 |
+| Target size | 0.510 | 0.036 | −0.212 | 0.072 |
+
+The apparent target size correlated positively with absolute pixel error (**ρ = +0.510**). After normalization by bounding-box scale, the correlation fell to **+0.036**. This suggests that image scale contributes substantially to the original correlation. Apparent size retained a weak negative correlation with translation error (**ρ = −0.212**).
+
+### Primary group comparison at 1 m / 10°
+
+| Feature | Within limits (951 images), median | Exceeding limits (49 images), median |
 | --- | ---: | ---: |
-| Normalized 2D keypoint error | 1.234% | 26.566% |
-| Local contrast | 23.853 | 12.284 |
-| Target size (approximate bounding box) | 12.646% | 9.387% |
-| Overexposure | 6.994% | 4.225% |
-| Underexposure | 3.149% | 0.000% |
+| Local contrast | 23.892 | 18.841 |
+| Overexposure | 6.762% | 12.999% |
+| Underexposure | 3.517% | 0.000% |
+| Target size | 12.726% | 11.131% |
+| Mean 2D keypoint error | 4.447 px | 13.236 px |
+| Normalized 2D error | 1.212% | 4.086% |
 
-Catastrophic cases also had lower median local contrast and smaller median target boxes. Visual inspection of severe errors revealed deep shadow, overexposure, and strong solar glare that obscured structural features. Reduced spacecraft visibility is a plausible contributor. Across the test set, however, simple brightness measurements showed no strong monotonic relationship with pose error. The approximate boxes include surrounding background pixels, which limits how well these measurements isolate illumination on the spacecraft. The analysis does not establish illumination as the primary cause of failure.
+Images exceeding the primary limits had substantially larger localization errors in both pixels and normalized units. They also had lower median local contrast, higher median overexposure, and slightly smaller apparent target boxes. Their median underexposure was zero, giving no indication of a simple increase in underexposure with pose error.
 
-### Visual comparisons
+### Balanced comparison of the best and worst 100 estimates
+
+We selected the 100 images with the lowest and the 100 with the highest combined translation and rotation error ranks. Membership describes relative performance. An image in the worst 100 can still fall within the primary limits.
+
+| Feature | Best 100 median | Worst 100 median |
+| --- | ---: | ---: |
+| Local contrast | 25.808 | 20.992 |
+| Overexposure | 4.036% | 8.009% |
+| Underexposure | 17.540% | 0.000% |
+| Target size | 14.674% | 11.139% |
+| Mean 2D error | 3.216 px | 8.548 px |
+| Normalized 2D error | 0.852% | 2.295% |
+
+Median normalized keypoint error was **2.69 times** as large in the worst 100. The localization gap therefore also appeared in a comparison extending beyond the 14 most severe threshold exceedances. The worst 100 had lower median contrast, smaller apparent boxes, and higher median overexposure, although the exposure distributions overlapped substantially.
+
+### Illumination and visual interpretation
 
 Each comparison shows the input image on the left and the keypoint overlay on the right. **Green circles** mark ground-truth keypoints and **red crosses** mark YOLO predictions. Select an image to view the full-resolution PNG.
 
@@ -114,6 +162,12 @@ Each comparison shows the input image on the left and the keypoint overlay on th
 | --- | --- |
 | [![Dimly lit HST with predicted keypoints clustered near the center](docs/images/output_0006065_comparison.png)](docs/images/output_0006065_comparison.png) | [![Washed-out HST with predicted keypoints displaced from annotations](docs/images/output_0003683_comparison.png)](docs/images/output_0003683_comparison.png) |
 | Underexposure was 76.935%. Predictions cluster near the center while the annotations span the spacecraft. Mean 2D error was **64.389 px**, translation error **253.864 m**, and rotation error **150.901°**. | Overexposure was 95.269%. Much of the structure blends into the bright background. Mean 2D error was **144.019 px**, translation error **5.748 m**, and rotation error **178.626°**. |
+
+### Main findings and limitations
+
+Across these synthetic HST images, the fraction of poses meeting an accuracy criterion depends on the selected limits. Larger keypoint errors consistently accompany poorer pose estimates, and accounting for bounding-box scale largely removes the apparent relationship between target size and pixel error.
+
+Some lower-performing groups have lower contrast, smaller targets, and greater overexposure. These differences vary in strength. Severe underexposure, overexposure, and solar glare can obscure spacecraft features, yet a bright background can still permit close landmark alignment when the structure remains distinguishable. The weak dataset-wide correlations for contrast and overexposure limit their value as measures of visibility. Boxes approximated from projected landmarks can include substantial background, so their exposure and contrast measurements mix spacecraft and background pixels. Illumination is a plausible contributor to individual errors. These observational comparisons cannot establish a primary cause.
 
 ## Repository structure
 
@@ -162,4 +216,4 @@ MyDrive/HST/
 
 ## Current status
 
-The 10K experiment has completed preprocessing, training, held-out test evaluation, 2D keypoint localization analysis, and PnP pose evaluation. The failure analysis compared successful and catastrophic predictions visually and compared the two groups statistically. Most test images had accurate pose estimates under the selected criteria, but the extreme errors warrant further investigation of navigation reliability. The next study will examine PnP reprojection errors and the geometry of the keypoint correspondences in catastrophic cases.
+The 10K HST experiment has completed preprocessing, YOLOv8s-Pose training and held-out evaluation, 2D keypoint localization evaluation, and 6-DoF pose evaluation with iterative PnP. The error analysis covers threshold sensitivity, statistical comparisons of estimates within and exceeding the primary limits, a balanced best/worst comparison, and visual inspection of successful and failure cases. Future work will examine PnP reprojection errors, pose ambiguities, and the geometric characteristics of severe errors.
