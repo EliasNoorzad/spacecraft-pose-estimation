@@ -76,6 +76,26 @@ Replacing YOLO predictions with ground-truth 2D projections checks the landmark 
 | 90th percentile | 0.000043 | 0.026846 |
 | Maximum | 0.000068 | 0.040213 |
 
+## Generalization and Overfitting Analysis
+
+Training and validation losses decreased across all five components: bounding-box loss, keypoint pose loss, keypoint objectness loss, classification loss, and distribution focal loss. Both sets of curves fell most rapidly early in training and approached stable values toward the end. Validation loss showed no sustained increase as training loss continued to fall. A gap remained in keypoint pose loss, where the final training loss was lower than the validation loss.
+
+![Training and validation loss history](docs/images/training_validation_losses.png)
+
+To assess whether this gap was accompanied by a difference in pose accuracy, we evaluated the saved `best.pt` checkpoint on 1,000 validation images and 1,000 held-out test images using the same model configuration and evaluation procedure.
+
+| Metric | Validation | Test |
+| --- | ---: | ---: |
+| Box mAP50–95 | 0.9780 | 0.9839 |
+| Pose mAP50–95 | 0.9708 | 0.9827 |
+| Median translation error | 0.2372 m | 0.2326 m |
+| Median rotation error | 2.4599° | 2.3508° |
+| Pose estimates exceeding 1 m / 10° | 7.4% | 4.9% |
+
+Box and pose mAP were similar across splits, as were the median translation and rotation errors after PnP. PnP returned a pose for all 1,000 images in each split. An estimate counted as exceeding the limits if its translation error exceeded 1 m or its rotation error exceeded 10°. Severe outliers persisted despite the close agreement in typical errors.
+
+Together, the loss histories and split comparison provide no strong evidence of severe overfitting within the evaluated synthetic HST distribution. Generalization to real spacecraft imagery or to substantially different imaging conditions remains untested by this experiment.
+
 ## Failure Analysis — 10K Experiment
 
 Across the 1,000 held-out images, we examined how 2D landmark localization, illumination, and apparent spacecraft size relate to camera-relative 6-DoF pose error. We varied the translation and rotation limits, compared the images within and exceeding the primary limits, and ranked the estimates to compare equal-sized groups at the two ends of the error distribution.
@@ -216,4 +236,4 @@ MyDrive/HST/
 
 ## Current status
 
-The 10K HST experiment has completed preprocessing, YOLOv8s-Pose training and held-out evaluation, 2D keypoint localization evaluation, and 6-DoF pose evaluation with iterative PnP. The error analysis covers threshold sensitivity, statistical comparisons of estimates within and exceeding the primary limits, a balanced best/worst comparison, and visual inspection of successful and failure cases. Future work will examine PnP reprojection errors, pose ambiguities, and the geometric characteristics of severe errors.
+The 10K HST experiment has completed preprocessing, YOLOv8s-Pose training and held-out evaluation, 2D keypoint localization evaluation, and 6-DoF pose evaluation with iterative PnP. The error analysis covers threshold sensitivity, statistical comparisons of estimates within and exceeding the primary limits, a balanced best/worst comparison, and visual inspection of successful and failure cases. The completed generalization analysis compares training and validation losses and evaluates the saved checkpoint on the validation and test splits. Future work will examine PnP reprojection errors, pose ambiguities, and the geometric characteristics of severe errors.
