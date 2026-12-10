@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from . import preprocess_fastposevit as source
 from .fastposevit_camera import Camera
@@ -90,7 +91,7 @@ def prepare_images(archive, yolo):
 
     with ZipFile(archive) as zipped:
         members = {}
-        for member in zipped.infolist():
+        for member in tqdm(zipped.infolist(), desc="Reading YOLO archive manifest", unit="entry"):
             parts = Path(member.filename).parts
             if len(parts) == 4 and parts[1] == "images" and parts[2] in SPLITS:
                 if not parts[3].lower().endswith(".png"):
@@ -106,7 +107,7 @@ def prepare_images(archive, yolo):
             yolo.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=yolo.parent) as tmp:
                 staged = Path(tmp) / "dataset"
-                for relative, member in members.items():
+                for relative, member in tqdm(members.items(), desc="Extracting YOLO images", unit="file"):
                     destination = staged / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     with zipped.open(member) as src, destination.open("xb") as dst:
@@ -136,7 +137,7 @@ def check_integrity(yolo, annotations, report):
         records = _read(annotations / f"{split}.json")
         require(isinstance(records, list), f"Expected a list in {split}.json")
         total += len(records)
-        for i, row in enumerate(records):
+        for i, row in enumerate(tqdm(records, desc=f"{split}: checking all annotations", unit="pose")):
             name = row.get("filename") if isinstance(row, dict) else None
             if not isinstance(name, str) or not name:
                 issues[f"{split}[{i}]"] = "missing filename"
@@ -178,7 +179,9 @@ def check_ground_truth(root, yolo, images, rows, boxes, report):
     renamed = source.renamed_images(yolo)
     residuals = {split: [] for split in SPLITS}
     current_metadata = None
-    for metadata, index, ref, raw, expected, box, _ in source.source_annotations(root):
+    frames_to_check = tqdm(source.source_annotations(root), total=len(images), unit="image",
+                           desc="Verifying all original PNGs, poses and landmark projections")
+    for metadata, index, ref, raw, expected, box, _ in frames_to_check:
         mapping = renamed.pop((metadata, index), None)
         name = mapping[0] + raw.suffix if mapping else raw.name
         require(name in remaining, f"Unmatched or repeated raw frame: {metadata} / {ref}")
@@ -214,12 +217,12 @@ def check_ground_truth(root, yolo, images, rows, boxes, report):
     return landmarks
 
 
-def make_loader(yolo, annotations, split, batch_size=16, rotation_format="quaternion"):
+def make_loader(yolo, annotations, split, batch_size=16, rotation_format="quaternion", *, indices=None):
     """Keep evaluation defaults enabled so accidental validation/test augmentation is visible."""
     args = argparse.Namespace(no_spatial_augmentation=True, no_bbox_augmentation=True,
                               no_pixel_augmentation=True) if split == "train" else None
     dataset = HSTDataset(yolo, split, rotation_format, args=args, annotation_dir=annotations)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+    return DataLoader(dataset, batch_size=batch_size, sampler=indices, shuffle=False, num_workers=0)
 
 
 def recover(relative, apparent, boxes):
@@ -265,10 +268,8 @@ def check_pixels(dataset, index, image, box):
     return float(error)
 
 
-def check_split(yolo, annotations, split, rows, boxes, batch_size):
-    loader = make_loader(yolo, annotations, split, batch_size)
-    dataset = loader.dataset
-    names = [item["filename"] for item in dataset.data]
+def check_geometry(names, rows, boxes, split):
+    """Compute reference targets, round trips and distributions for the entire split."""
     t = torch.tensor([rows[n]["hst_translation_m"] for n in names], dtype=torch.float64)
     q = torch.tensor([rows[n]["hst_quaternion_wxyz"] for n in names], dtype=torch.float64)
     raw_boxes = torch.tensor([boxes[n] for n in names], dtype=torch.float64)
@@ -287,45 +288,13 @@ def check_split(yolo, annotations, split, rows, boxes, batch_size):
     require(distance.max() <= LIMITS["translation_m"] and angle.max() <= LIMITS["rotation_deg"],
             f"Round-trip error too high in {split}")
 
-    matrix_loader = make_loader(yolo, annotations, split, batch_size, "matrix")
-    matrix_batch = next(iter(matrix_loader))
-    check_batch(matrix_batch, matrix=True)
-    offset = 0
-    pixel_errors = []
-    for batch in loader:
-        check_batch(batch)
-        image, target_t, target_q, bbox = batch
-        end = offset + len(image)
-        require(torch.equal(bbox, crops[offset:end]), f"{split} crop mismatch at batch {offset}")
-        torch.testing.assert_close(target_t, relative[offset:end], rtol=0, atol=1e-6)
-        require(angular_error_deg(target_q, apparent[offset:end]).max() <= LIMITS["rotation_deg"],
-                f"{split} apparent pose mismatch at batch {offset}")
-        if offset == 0:
-            expected = (image, target_t, quaternion_to_rotation_matrix(target_q), bbox)
-            torch.testing.assert_close(tuple(matrix_batch), expected, atol=1e-6, rtol=0)
-        for j in range(len(image)):
-            index = offset + j
-            # One independent pixel reference per batch. Re-read all evaluation samples.
-            if j == 0:
-                pixel_errors.append(check_pixels(dataset, index, image[j], bbox[j]))
-            if split != "train":
-                require(dataset.spatial_transformer is None and not dataset._has_pixel_aug,
-                        f"Evaluation augmentation enabled in {split}")
-                require(all(torch.equal(tensor[j], again) for tensor, again in zip(batch, dataset[index])),
-                        f"Nondeterministic sample: {names[index]}")
-        offset = end
-    require(offset == len(names), f"Partial loader iteration: {split}")
     metrics = {
         "translation_m": statistics(distance),
         "rotation_deg": statistics(angle),
         "max_quaternion_norm_error": (q.norm(dim=1) - 1).abs().max().item(),
         "max_orthogonality_error": orth,
         "max_determinant_error": det,
-        "normalized_pixel_max": max(pixel_errors),
-        "pixel_checks": len(pixel_errors),
-        "determinism_checks": offset if split != "train" else 0,
-        "matrix_batch_size": len(matrix_batch[0]),
-        "samples": offset,
+        "samples": len(names),
     }
     width, height = (raw_boxes[:, 2:] - raw_boxes[:, :2]).T
     features = {
@@ -333,7 +302,63 @@ def check_split(yolo, annotations, split, rows, boxes, batch_size):
         "box_aspect_ratio": width / height, "distance_m": t.norm(dim=1),
         "relative_x": relative[:, 0], "relative_y": relative[:, 1], "relative_z": relative[:, 2],
     }
-    return metrics, {name: statistics(values) for name, values in features.items()}
+    distributions = {name: statistics(values) for name, values in features.items()}
+    return metrics, distributions, (relative, apparent, crops)
+
+
+def loader_indices(split, size, loader_samples, seed, exhaustive):
+    """Draw once per split, independent of batch size, worker state and augmentation RNG."""
+    if exhaustive or loader_samples >= size:
+        return list(range(size))
+    rng = np.random.default_rng([seed, SPLITS.index(split)])
+    return sorted(rng.choice(size, size=loader_samples, replace=False).tolist())
+
+
+def check_loader(yolo, annotations, split, batch_size, indices, targets):
+    """Decode only selected images, using identical row indices in both representations."""
+    loader = make_loader(yolo, annotations, split, batch_size, indices=indices)
+    matrix_loader = make_loader(yolo, annotations, split, batch_size, "matrix", indices=indices)
+    dataset = loader.dataset
+    if split != "train":
+        require(dataset.spatial_transformer is None and not dataset._has_pixel_aug,
+                f"Evaluation augmentation enabled in {split}")
+
+    relative, apparent, crops = targets
+    checked = 0
+    pixel_errors = []
+    mode = "exhaustive" if len(indices) == len(dataset) else "sampled"
+    desc = f"{split}: {mode} loader checks ({len(indices)}/{len(dataset)})"
+    with tqdm(total=len(indices), desc=desc, unit="image") as progress:
+        for batch, matrix_batch in zip(loader, matrix_loader, strict=True):
+            check_batch(batch)
+            check_batch(matrix_batch, matrix=True)
+            image, target_t, target_q, bbox = batch
+            selected = indices[checked:checked + len(image)]
+            require(torch.equal(bbox, crops[selected]), f"{split} crop mismatch at offset {checked}")
+            torch.testing.assert_close(target_t, relative[selected], rtol=0, atol=1e-6)
+            require(angular_error_deg(target_q, apparent[selected]).max() <= LIMITS["rotation_deg"],
+                    f"{split} apparent pose mismatch at offset {checked}")
+            expected = (image, target_t, quaternion_to_rotation_matrix(target_q), bbox)
+            torch.testing.assert_close(tuple(matrix_batch), expected, atol=1e-6, rtol=0)
+            for j, index in enumerate(selected):
+                pixel_errors.append(check_pixels(dataset, index, image[j], bbox[j]))
+                if split != "train":
+                    repeated = dataset[index]
+                    require(all(torch.equal(tensor[j], again) for tensor, again in zip(batch, repeated)),
+                            f"Nondeterministic sample: {dataset.data[index]['filename']}")
+            checked += len(image)
+            progress.update(len(image))
+    require(checked == len(indices), f"Partial loader iteration: {split}")
+    return {
+        "loader_mode": mode,
+        "loader_samples": checked,
+        "loader_batches": len(loader),
+        "matrix_batch_size": min(batch_size, checked),
+        "matrix_checks": checked,
+        "pixel_checks": len(pixel_errors),
+        "normalized_pixel_max": max(pixel_errors),
+        "determinism_checks": checked if split != "train" else 0,
+    }
 
 
 def training_dataset(yolo, annotations, seed, **flags):
@@ -391,7 +416,9 @@ def check_augmentation(yolo, annotations, landmarks, seed):
     clean = make_loader(yolo, annotations, "train").dataset
     indices = np.random.default_rng(seed).choice(len(clean), size=min(12, len(clean)), replace=False)
     rolls = training_dataset(yolo, annotations, seed, no_bbox_augmentation=True, no_pixel_augmentation=True)
-    results = [_check_roll(rolls, int(i), deg, landmarks) for deg in (17, 183) for i in indices]
+    trials = [(int(i), deg) for deg in (17, 183) for i in indices]
+    results = [_check_roll(rolls, i, deg, landmarks)
+               for i, deg in tqdm(trials, desc="Controlled camera rolls", unit="trial")]
     residuals, translation, angles, pixels = zip(*results)
     changes = {}
     for mode in ("box", "standard", "domain_gap"):
@@ -400,7 +427,7 @@ def check_augmentation(yolo, annotations, landmarks, seed):
             no_pixel_augmentation=mode == "box", domain_gap_pixel_augmentation=mode == "domain_gap",
         )
         changed = 0
-        for i in np.resize(indices, 12):
+        for i in tqdm(np.resize(indices, 12), desc=f"Augmentation: {mode}", unit="trial"):
             original, _, expected_q, original_box = clean[int(i)]
             image, relative, apparent, box = augmented[int(i)]
             check_batch([x[None] for x in (image, relative, apparent, box)])
@@ -425,21 +452,51 @@ def check_augmentation(yolo, annotations, landmarks, seed):
     }
 
 
-def validate_dataset(root, yolo, annotations, batch_size=16, seed=42):
+def validate_dataset(root, yolo, annotations, batch_size=16, seed=42, loader_samples=100, exhaustive=False):
     """Run on CPU. Return a JSON-serializable report, including failure diagnostics."""
     report = {"status": "failed", "seed": seed, "tolerances": LIMITS}
+    report["loader_sampling"] = {"exhaustive": exhaustive, "samples_per_split": loader_samples}
     try:
+        require(isinstance(loader_samples, int) and loader_samples > 0, "loader_samples must be positive")
+        require(batch_size > 0, "batch_size must be positive")
         images, rows, boxes = check_integrity(yolo, annotations, report)
-        print("Checking original PNGs, poses and keypoint projections", flush=True)
         landmarks = check_ground_truth(root, yolo, images, rows, boxes, report)
         report["validation"] = {}
         report["distributions"] = {}
-        for split in SPLITS:
-            print(f"Checking {split} targets and loader", flush=True)
-            metrics, features = check_split(yolo, annotations, split, rows, boxes, batch_size)
+        # Finish all pose checks before any loader iteration. JSON order is HSTDataset's index order.
+        targets = {}
+        report["coverage"] = {}
+        for split in tqdm(SPLITS, desc="Exhaustive pose round trips", unit="split"):
+            names = [name for name in rows if images[name][0] == split]
+            metrics, features, targets[split] = check_geometry(names, rows, boxes, split)
             report["validation"][split] = metrics
             report["distributions"][split] = features
-        print("Checking training augmentations", flush=True)
+            report["coverage"][split] = {
+                "exhaustive": {
+                    "images_and_annotations": len(names),
+                    "original_png_comparisons": len(names),
+                    "source_poses_and_boxes": len(names),
+                    "quaternions_and_rotation_matrices": len(names),
+                    "reprojection_images": len(names),
+                    "in_frame_landmarks": report["reprojection_px"][split]["count"],
+                    "translation_round_trips": len(names),
+                    "rotation_round_trips": len(names),
+                }
+            }
+
+        for split in SPLITS:
+            size = report["images"][split]
+            indices = loader_indices(split, size, loader_samples, seed, exhaustive)
+            checks = check_loader(yolo, annotations, split, batch_size, indices, targets[split])
+            report["validation"][split].update(checks)
+            report["coverage"][split]["loader"] = {
+                "mode": checks["loader_mode"],
+                "batching_and_tensor_checks": checks["loader_samples"],
+                "box_and_pose_targets": checks["loader_samples"],
+                "crop_padding_resize_normalization": checks["pixel_checks"],
+                "quaternion_and_matrix": checks["matrix_checks"],
+                "determinism": checks["determinism_checks"],
+            }
         report["augmentation"] = check_augmentation(yolo, annotations, landmarks, seed)
         report["status"] = "passed"
     except (OSError, KeyError, ValueError, TypeError, RuntimeError, AssertionError, IndexError, cv2.error) as exc:
@@ -457,10 +514,15 @@ def main():
     parser.add_argument("--report", type=Path, help="New report file, never overwritten")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--loader-samples", type=int, default=100,
+                        help="Maximum images per split for loader checks (default: 100)")
+    parser.add_argument("--exhaustive", action="store_true",
+                        help="Run loader checks on every image. Geometry and integrity always use all images.")
     args = parser.parse_args()
     if args.report and args.report.exists():
         parser.error(f"Report already exists: {args.report}")
-    result = validate_dataset(args.root, args.yolo, args.annotations or args.yolo, args.batch_size, args.seed)
+    result = validate_dataset(args.root, args.yolo, args.annotations or args.yolo,
+                              args.batch_size, args.seed, args.loader_samples, args.exhaustive)
     text = json.dumps(result, indent=2, allow_nan=False)
     print(text)
     if args.report:
