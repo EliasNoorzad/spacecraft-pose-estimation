@@ -1,1 +1,36 @@
-{}
+# HST baseline. Paths can be overridden on the command line.
+dataset_root: /content/hst_yolo_pose_10k
+annotation_dir: /content/drive/MyDrive/HST/FastPoseViT/annotations_10k
+output_dir: /content/drive/MyDrive/HST/FastPoseViT/runs/vit_b_16_baseline
+train_count: 8000
+val_count: 1000
+backbone: vit_b_16
+image_size: 224
+pretrained: true  # torchvision ImageNet SWAG backbone; fresh pose head
+# Fine-tune every parameter. Linear heads emit 3 translation and 6 raw rotation
+# coordinates supervised by crop-relative translations and apparent matrices.
+nb_class_tokens: 1
+merge_outputs: true
+translation_loss: relative_translation
+rotation_loss: 6d_relative_frobenius
+optimizer: muon
+# Muon momentum 0.95, Nesterov, five Newton–Schulz steps. Auxiliary Adam uses
+# 0.1 times Muon's LR, betas (0.9, 0.95), epsilon 1e-10. No weight decay.
+# Per-update cosine schedule; LR bounds scale by batch_size / 4.
+max_lr: 0.0001
+min_lr: 0.000001
+cycle_epochs: 10
+cycle_multiplier: 2
+batch_size: 8
+epochs: 150
+# No early stopping. Cycle lengths are 10, 20, 40 and 80 epochs.
+seed: 42
+workers: 2
+spatial_augmentation: true
+bbox_augmentation: true
+bbox_crop_percent: 10.0
+pixel_augmentation: false
+# Style augmentation is disabled.
+amp: true
+clip_grad_norm: null
+compile: false
