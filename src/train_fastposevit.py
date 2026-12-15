@@ -70,20 +70,31 @@ def loader(ds, c, training, epoch, device):
                       worker_init_fn=seed_worker, generator=torch.Generator().manual_seed(seed))
 
 
-def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device, clip):
+# Permit repeated backoff below scale 1, but bound a run with no numerical progress.
+MAX_CONSECUTIVE_OVERFLOWS = 32
+
+
+def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device, clip, consecutive_skips=0):
+    """Advance the cosine schedule once per successful update. Each overflow
+    delays the next restart by one attempted batch. Loss means cover all
+    examples with a finite forward loss, including skipped updates.
+    """
     model.train()
     sums = torch.zeros(3, dtype=torch.float64, device=device)
     seen = 0
     group_names = ["muon" if g.get("use_muon") else
                    ("aux_adam" if "use_muon" in g else "adamw") for g in optimizer.param_groups]
-    rates = {}
+    rates = {f"lr_{name}_{end}": None for name in group_names for end in ("first", "last")}
+    attempted = skipped = 0
+    amp = scaler.is_enabled()
     optimizer.zero_grad(set_to_none=True)
     for images, target, rotation, bbox in tqdm(batches, desc="Training", leave=False):
+        attempted += 1
         images, target, rotation, bbox = (v.to(device, non_blocking=True) for v in (images, target, rotation, bbox))
         norms = torch.linalg.vector_norm(target.float(), dim=1)
         if not (torch.isfinite(norms) & (norms > 0)).all():
             raise FloatingPointError(f"Invalid translation target norm at iteration {scheduler.last_epoch}")
-        with torch.autocast(device.type, enabled=scaler.is_enabled()):
+        with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
             output = model(images)
         output = output.float() if isinstance(output, torch.Tensor) else tuple(v.float() for v in output)
         terms = torch.stack(criterion(output, target.float(), rotation.float(), bbox.float()))
@@ -91,21 +102,42 @@ def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device,
             raise FloatingPointError(f"Nonfinite training loss at iteration {scheduler.last_epoch}")
         scaler.scale(terms[0]).backward()
         scaler.unscale_(optimizer)
-        # Also checks the unscaled global gradient norm when clipping is disabled.
-        torch.nn.utils.clip_grad_norm_(model.parameters(), math.inf if clip is None else clip,
-                                       error_if_nonfinite=True)
-        for name, group in zip(group_names, optimizer.param_groups):
-            rates.setdefault(f"lr_{name}_first", group["lr"])
-            rates[f"lr_{name}_last"] = group["lr"]
+        if not amp or clip is not None:
+            grads = [p.grad for p in model.parameters() if p.grad is not None]
+            finite = torch.stack([torch.linalg.vector_norm(g, ord=math.inf) for g in grads]).isfinite().all()
+            if not finite and not amp:
+                raise FloatingPointError(f"Nonfinite FP32 gradient at update {scheduler.last_epoch}")
+            if finite and clip is not None:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), clip, error_if_nonfinite=True)
+        old_scale = scaler.get_scale()
         scaler.step(optimizer)
         scaler.update()
         optimizer.zero_grad(set_to_none=True)
-        scheduler.step()
         sums += terms.detach().double() * images.size(0)
         seen += images.size(0)
+        # With one optimizer and default update(), backoff identifies a skipped
+        # step. A successful step can leave the scale unchanged or grow it.
+        new_scale = scaler.get_scale()
+        if amp and new_scale < old_scale:
+            skipped += 1
+            consecutive_skips += 1
+            tqdm.write(f"AMP overflow at batch {attempted}: skipped update after {scheduler.last_epoch} "
+                       f"successful updates; scale {old_scale:g} -> {new_scale:g}.")
+            if consecutive_skips >= MAX_CONSECUTIVE_OVERFLOWS or new_scale == 0:
+                raise FloatingPointError(f"Persistent AMP overflow: {consecutive_skips} consecutive skips, "
+                                         f"scale {new_scale:g}")
+            continue
+        consecutive_skips = 0
+        for name, group in zip(group_names, optimizer.param_groups):
+            if rates[f"lr_{name}_first"] is None:
+                rates[f"lr_{name}_first"] = group["lr"]
+            rates[f"lr_{name}_last"] = group["lr"]
+        scheduler.step()
     total, translation, rotation = (sums / seen).tolist()
     return dict(train_samples=seen, train_loss=total, train_translation_loss=translation,
-                train_rotation_loss=rotation, **rates)
+                train_rotation_loss=rotation, attempted_batches=attempted,
+                successful_updates=attempted - skipped, skipped_updates=skipped,
+                consecutive_skips=consecutive_skips, **rates)
 
 
 def valid_rotations(r):
@@ -263,6 +295,7 @@ def fit(c, train, val, device, resume=False):
     history = []
     best = None
     best_epoch = None
+    attempted_batches = skipped_updates = consecutive_skips = 0
     if state:
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
@@ -271,8 +304,14 @@ def fit(c, train, val, device, resume=False):
             scaler.load_state_dict(state["scaler"])
         best, history = state["best_score"], state["history"]
         best_epoch = state["best_epoch"]
-        if not (scheduler.last_epoch == state["global_iteration"] == state["epoch"] * steps and
-                len(history) == state["epoch"]):
+        # Older checkpoints predate overflow handling: every completed batch took a step.
+        successful = state.get("successful_updates", state["global_iteration"])
+        attempted_batches = state.get("attempted_batches", successful)
+        skipped_updates = state.get("skipped_updates", 0)
+        consecutive_skips = state.get("consecutive_skips", 0)
+        if not (scheduler.last_epoch == state["global_iteration"] == successful and
+                attempted_batches == successful + skipped_updates == state["epoch"] * steps and
+                0 <= consecutive_skips <= skipped_updates and len(history) == state["epoch"]):
             raise ValueError("Checkpoint iteration or epoch disagrees with data loader")
         # If interrupted between the latest and best writes, finish publishing the best.
         if best_epoch == state["epoch"]:
@@ -294,7 +333,10 @@ def fit(c, train, val, device, resume=False):
     for epoch in range(len(history) + 1, c["epochs"] + 1):
         start = time.monotonic()
         trained = train_epoch(wrapped, loader(train, c, True, epoch, device), criterion, optimizer,
-                              scheduler, scaler, device, c["clip_grad_norm"])
+                              scheduler, scaler, device, c["clip_grad_norm"], consecutive_skips)
+        attempted_batches += trained["attempted_batches"]
+        skipped_updates += trained["skipped_updates"]
+        consecutive_skips = trained["consecutive_skips"]
         metrics = validate(wrapped, loader(val, c, False, epoch, device), device)
         row = dict(epoch=epoch, global_iteration=scheduler.last_epoch, git_revision=revision, **trained, **metrics,
                    seconds=time.monotonic() - start)
@@ -305,6 +347,8 @@ def fit(c, train, val, device, resume=False):
         atomic_save(latest, dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                                  scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
                                  epoch=epoch, global_iteration=scheduler.last_epoch, best_score=best,
+                                 attempted_batches=attempted_batches, successful_updates=scheduler.last_epoch,
+                                 skipped_updates=skipped_updates, consecutive_skips=consecutive_skips,
                                  best_epoch=best_epoch,
                                  config=c, history=history, rng=rng_state()))
         if epoch == best_epoch:

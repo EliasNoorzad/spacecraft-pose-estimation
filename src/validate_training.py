@@ -133,8 +133,10 @@ def check_bad_training():
         try:
             train.train_epoch(model, [(p, t, r, b)], PoseLoss(), opt, scheduler,
                               torch.amp.GradScaler("cuda", enabled=False), CPU, None)
-        except (FloatingPointError, RuntimeError) as err:
-            assert fault.split()[-1].lower() in str(err).lower() or "non-finite" in str(err).lower(), err
+        except FloatingPointError as err:
+            expected = {"zero target": "Invalid translation target norm", "nonfinite loss": "Nonfinite training loss",
+                        "nonfinite gradient": "Nonfinite FP32 gradient"}
+            assert expected[fault] in str(err), err
         else:
             raise AssertionError(f"Undetected {fault}")
         assert scheduler.last_epoch == 0
@@ -156,22 +158,123 @@ def check_training_reduction():
     torch.testing.assert_close(torch.tensor(actual), expected)
 
 
+def check_overflow(device):
+    """Cause real FP16 overflow when the backward seed 65536 is cast to half."""
+    for clip in (None, 0.25):
+        model = torch.nn.Linear(9, 9).to(device)
+        opt = build_optimizer(model, "muon", 1e-4)
+        sched = CosineWarmRestarts(opt, 1e-4, 1e-6, 2)
+        scaler = torch.amp.GradScaler(device.type, init_scale=65536, growth_interval=2)
+        _, t, r, b = known_poses()
+        batch = [(torch.ones(1, 9), t[:1], r[:1], b[:1])]
+
+        def loss(out, *args):
+            term = out[0, 0]
+            return term, term, term * 0
+
+        def run(consecutive_skips=0):
+            return train.train_epoch(model, batch, loss, opt, sched, scaler, device, clip, consecutive_skips)
+
+        params = copy.deepcopy(model.state_dict())
+        rates = sched.get_last_lr().copy()
+        with patch.object(torch.nn.utils, "clip_grad_norm_", wraps=torch.nn.utils.clip_grad_norm_) as clipping:
+            log = run()
+            assert (log["attempted_batches"], log["successful_updates"], log["skipped_updates"]) == (1, 0, 1)
+            assert scaler.get_scale() == 32768 and sched.last_epoch == 0 and sched.get_last_lr() == rates
+            assert [g["lr"] for g in opt.param_groups] == rates and not opt.state
+            torch.testing.assert_close(params, model.state_dict(), rtol=0, atol=0)
+            clipping.assert_not_called()
+            for step in (1, 2):
+                log = run()
+                assert log["successful_updates"] == 1 and log["skipped_updates"] == 0
+                assert sched.last_epoch == step and log["consecutive_skips"] == 0
+            assert not torch.equal(params["weight"], model.weight)
+            assert scaler.get_scale() == 65536 and clipping.call_count == (0 if clip is None else 2)
+            # The next backward overflows again. Simulate the end of a checkpointed streak.
+            try:
+                run(consecutive_skips=train.MAX_CONSECUTIVE_OVERFLOWS - 1)
+            except FloatingPointError as err:
+                assert "Persistent AMP overflow" in str(err)
+            else:
+                raise AssertionError("Persistent AMP overflow went unreported")
+            assert scaler.get_scale() == 32768 and sched.last_epoch == 2
+            batch[0][0].fill_(math.nan)
+            try:
+                run()
+            except FloatingPointError as err:
+                assert "Nonfinite training loss" in str(err)
+            else:
+                raise AssertionError("Nonfinite AMP forward loss went unreported")
+            assert scaler.get_scale() == 32768 and sched.last_epoch == 2
+    print(device, "FP16 overflow: scale 65536 -> 32768, weights and LR unchanged; two successful steps, scale 65536.")
+
+
+def tiny_pose_model(*args, **kwargs):
+    model = torch.nn.Linear(9, 9)
+    with torch.no_grad():
+        model.weight.copy_(torch.eye(9))
+        model.bias.zero_()
+    return model
+
+
+def check_overflow_resume(c, out, device):
+    ds = TensorDataset(*known_poses())
+    c = dict(c, batch_size=2, workers=0, epochs=2, cycle_epochs=1)
+    control = dict(c, output_dir=str(out / "control"))
+    trial = dict(c, output_dir=str(out / "resume"))
+
+    def skip_second_backward(*args, **kwargs):
+        model = tiny_pose_model()
+        calls = 0
+
+        def overflow(grad):
+            nonlocal calls
+            calls += 1
+            return torch.full_like(grad, math.inf) if calls == 2 else grad
+
+        model.weight.register_hook(overflow)
+        return model
+
+    # Exercise fit's real save/load path with a real device GradScaler, including on CPU.
+    scaler_type = torch.amp.GradScaler
+    with (patch.object(torch.amp, "GradScaler", side_effect=lambda *a, **k: scaler_type(device.type, init_scale=8)),
+          patch.object(train, "seed_transforms"), patch.object(train, "save_history")):
+        with patch.object(train, "FastPoseViT", skip_second_backward):
+            train.fit(control, ds, ds, device)
+            train.fit(dict(trial, epochs=1), ds, ds, device)
+        def latest(config):
+            return torch.load(Path(config["output_dir"]) / "latest.pt", weights_only=False, map_location="cpu")
+        interrupted = latest(trial)
+        assert interrupted["epoch"] == 1 and interrupted["attempted_batches"] == 2
+        assert interrupted["successful_updates"] == interrupted["skipped_updates"] == interrupted["consecutive_skips"] == 1
+        assert interrupted["scaler"]["scale"] == 4 and interrupted["scheduler"]["last_epoch"] == 1
+        with patch.object(train, "FastPoseViT", tiny_pose_model):
+            train.fit(trial, ds, ds, device, resume=True)
+        full, resumed = latest(control), latest(trial)
+    assert resumed["attempted_batches"] == 4 and resumed["skipped_updates"] == 1 and resumed["consecutive_skips"] == 0
+    assert resumed["global_iteration"] == resumed["successful_updates"] == resumed["scheduler"]["last_epoch"] == 3
+    assert resumed["history"][-1]["lr_muon_first"] == interrupted["scheduler"]["_last_lr"][0]
+    for key in ("scheduler", "scaler", "model", "optimizer"):
+        torch.testing.assert_close(full[key], resumed[key], rtol=0, atol=0)
+    print(device, "AMP checkpoint: 4 attempted, 3 successful, 1 skipped; exact interrupted/uninterrupted state match.")
+
+
 def check_continuation(c, out):
     # A small deterministic model allows a bit-for-bit interrupted vs uninterrupted comparison.
     p, t, r, b = known_poses()
     ds = TensorDataset(p, t, r, b)
-    def tiny_model(*args, **kwargs):
-        model = torch.nn.Linear(9, 9)
-        with torch.no_grad():
-            model.weight.copy_(torch.eye(9))
-            model.bias.zero_()
-        return model
     c = dict(c, batch_size=2, workers=0, epochs=2, cycle_epochs=1)
-    with patch.object(train, "FastPoseViT", tiny_model), patch.object(train, "seed_transforms"):
+    with patch.object(train, "FastPoseViT", tiny_pose_model), patch.object(train, "seed_transforms"):
         control = dict(c, output_dir=str(out / "control"))
         trial = dict(c, output_dir=str(out / "resume"))
         train.fit(control, ds, ds, CPU)
         train.fit(dict(trial, epochs=1), ds, ds, CPU)
+        # A checkpoint from before skip tracking has only global_iteration.
+        path = Path(trial["output_dir"]) / "latest.pt"
+        legacy = torch.load(path, weights_only=False)
+        for key in ("successful_updates", "attempted_batches", "skipped_updates", "consecutive_skips"):
+            del legacy[key]
+        torch.save(legacy, path)
         train.fit(trial, ds, ds, CPU, resume=True)
     def read(name, filename):
         return torch.load(out / name / filename, weights_only=False, map_location="cpu")
@@ -189,7 +292,7 @@ def check_continuation(c, out):
     bad_input = p.clone()
     bad_input[0, 2] = -1000
     invalid_val = TensorDataset(bad_input, t, r, b)
-    with patch.object(train, "FastPoseViT", tiny_model), patch.object(train, "seed_transforms"):
+    with patch.object(train, "FastPoseViT", tiny_pose_model), patch.object(train, "seed_transforms"):
         train.fit(dict(trial, epochs=3), ds, invalid_val, CPU, resume=True)
     latest = read("resume", "latest.pt")
     assert latest["global_iteration"] == 6 and latest["history"][-1]["pose_score"] is None
@@ -239,6 +342,14 @@ def main():
     check_training_reduction()
     with TemporaryDirectory() as tmp:
         check_continuation(c, Path(tmp))
+        devices = [CPU]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        else:
+            print("CUDA unavailable; CUDA AMP verification pending.")
+        for device in devices:
+            check_overflow(device)
+            check_overflow_resume(c, Path(tmp) / device.type, device)
         if args.dataset_root:
             check_hst(c, args, Path(tmp))
 
