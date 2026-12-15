@@ -74,7 +74,8 @@ def loader(ds, c, training, epoch, device):
 MAX_CONSECUTIVE_OVERFLOWS = 32
 
 
-def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device, clip, consecutive_skips=0):
+def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device, clip, consecutive_skips=0,
+                desc="Training"):
     """Advance the cosine schedule once per successful update. Each overflow
     delays the next restart by one attempted batch. Loss means cover all
     examples with a finite forward loss, including skipped updates.
@@ -88,7 +89,8 @@ def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device,
     attempted = skipped = 0
     amp = scaler.is_enabled()
     optimizer.zero_grad(set_to_none=True)
-    for images, target, rotation, bbox in tqdm(batches, desc="Training", leave=False):
+    progress = tqdm(batches, desc=desc, unit="batch", miniters=1, mininterval=1)
+    for images, target, rotation, bbox in progress:
         attempted += 1
         images, target, rotation, bbox = (v.to(device, non_blocking=True) for v in (images, target, rotation, bbox))
         norms = torch.linalg.vector_norm(target.float(), dim=1)
@@ -118,7 +120,12 @@ def train_epoch(model, batches, criterion, optimizer, scheduler, scaler, device,
         # With one optimizer and default update(), backoff identifies a skipped
         # step. A successful step can leave the scale unchanged or grow it.
         new_scale = scaler.get_scale()
-        if amp and new_scale < old_scale:
+        overflow = amp and new_scale < old_scale
+        batch_total, batch_translation, batch_rotation = terms.detach().tolist()
+        progress.set_postfix(dict(loss=batch_total, translation=batch_translation, rotation=batch_rotation,
+                                  **{f"lr_{name}": g["lr"] for name, g in zip(group_names, optimizer.param_groups)},
+                                  skipped=skipped + int(overflow)), refresh=False)
+        if overflow:
             skipped += 1
             consecutive_skips += 1
             tqdm.write(f"AMP overflow at batch {attempted}: skipped update after {scheduler.last_epoch} "
@@ -179,11 +186,11 @@ def pose_errors(output, target, target_r, bbox):
 
 
 @torch.inference_mode()
-def validate(model, batches, device):
+def validate(model, batches, device, desc="Validation"):
     model.eval()
     errors = []
     counts = dict(val_samples=0, nonfinite=0, invalid_rotation=0, nonpositive_depth=0, invalid_samples=0)
-    for batch in tqdm(batches, desc="Validation", leave=False):
+    for batch in tqdm(batches, desc=desc, unit="batch", miniters=1, mininterval=1):
         image, target, rotation, bbox = (v.to(device, non_blocking=True) for v in batch)
         values, failures = pose_errors(model(image), target, rotation, bbox)
         for key, n in failures.items():
@@ -204,8 +211,10 @@ def validate(model, batches, device):
 
 def atomic_save(path, obj):
     tmp = path.with_suffix(path.suffix + ".tmp")
+    print(f"Saving checkpoint {path} ...", flush=True)
     torch.save(obj, tmp)
     os.replace(tmp, path)
+    print(f"Saved checkpoint {path}", flush=True)
 
 
 def write_json(path, obj):
@@ -332,15 +341,18 @@ def fit(c, train, val, device, resume=False):
         save_history(out, history)
     for epoch in range(len(history) + 1, c["epochs"] + 1):
         start = time.monotonic()
+        epoch_label = f"Epoch {epoch}/{c['epochs']}"
         trained = train_epoch(wrapped, loader(train, c, True, epoch, device), criterion, optimizer,
-                              scheduler, scaler, device, c["clip_grad_norm"], consecutive_skips)
+                              scheduler, scaler, device, c["clip_grad_norm"], consecutive_skips,
+                              desc=f"{epoch_label} Training")
         attempted_batches += trained["attempted_batches"]
         skipped_updates += trained["skipped_updates"]
         consecutive_skips = trained["consecutive_skips"]
-        metrics = validate(wrapped, loader(val, c, False, epoch, device), device)
+        metrics = validate(wrapped, loader(val, c, False, epoch, device), device, desc=f"{epoch_label} Validation")
         row = dict(epoch=epoch, global_iteration=scheduler.last_epoch, git_revision=revision, **trained, **metrics,
                    seconds=time.monotonic() - start)
         history.append(row)
+        print(json.dumps(row, allow_nan=False), flush=True)
         score = metrics["pose_score"]
         if score is not None and (best is None or score < best):
             best, best_epoch = score, epoch
@@ -353,7 +365,6 @@ def fit(c, train, val, device, resume=False):
                                  config=c, history=history, rng=rng_state()))
         if epoch == best_epoch:
             atomic_save(out / "best.pt", dict(epoch=epoch, pose_score=best, model=model.state_dict(), config=c))
-        print(json.dumps(row, allow_nan=False), flush=True)
         save_history(out, history)
     return history
 
